@@ -1,0 +1,8 @@
+# One blocked word per line. Lines starting with # are ignored.
+# "badword" is a test entry; add your real list below it.
+badword
+Nigga
+Nigger
+nigga
+nigger
+niga
