@@ -6,6 +6,7 @@ import re
 from datetime import date
 
 import aiohttp
+from aiohttp import web as webserver
 import discord
 import emoji as emoji_lib
 from openai import AsyncOpenAI
@@ -55,6 +56,17 @@ class Frontiers(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
+        # Render web services must answer on a port (only runs when PORT is set)
+        if os.getenv("PORT"):
+            app = webserver.Application()
+
+            async def home(request):
+                return webserver.Response(text="Frontiers is running")
+
+            app.router.add_get("/", home)
+            runner = webserver.AppRunner(app)
+            await runner.setup()
+            await webserver.TCPSite(runner, "0.0.0.0", int(os.environ["PORT"])).start()
         await self.tree.sync()
         clear_memory.start()
         quiz.hourly.start()
