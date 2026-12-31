@@ -1,8 +1,11 @@
 """Hourly trivia with a leaderboard. Questions: Open Trivia DB (opentdb.com)."""
+import asyncio
 import json
 import logging
 import os
 import random
+import re
+import time
 from urllib.parse import unquote
 
 import aiohttp
@@ -13,6 +16,7 @@ SCORE_FILE = "leaderboard.json"
 POINTS = {"easy": 1, "medium": 2, "hard": 3}
 current = None  # the open question
 client = None
+lock = asyncio.Lock()  # stops two questions posting at once
 
 
 def load_scores():
@@ -32,56 +36,103 @@ def add_points(guild_id, user_id, points):
     return server[str(user_id)]
 
 
+def math_question(level):
+    a, b, c = random.randint(10, 60), random.randint(3, 12), random.randint(2, 9)
+    if level == "easy":
+        text, answer = random.choice([(f"{a} + {b}", a + b), (f"{a} - {b}", a - b)])
+    elif level == "medium":
+        text, answer = f"{a} × {b}", a * b
+    else:
+        text, answer = random.choice([(f"{a} × {b} + {c}", a * b + c),
+                                      (f"({a} - {b}) × {c}", (a - b) * c)])
+    return {"kind": "math", "level": level, "category": "Math",
+            "question": f"What is {text}?", "answer": str(answer)}
+
+
+def works_without_choices(item):
+    question = unquote(item["question"]).casefold()
+    answer = unquote(item["correct_answer"])
+    needs_choices = ("which of", "following", "these", " not ", "which one")
+    return len(answer) <= 25 and not any(w in question for w in needs_choices)
+
+
 async def fetch_question():
     level = random.choice(list(POINTS))
-    url = ("https://opentdb.com/api.php?amount=1&type=multiple"
+    kind = random.choice(["multiple", "identification", "math"])
+    if kind == "math":
+        return math_question(level)
+    url = ("https://opentdb.com/api.php?amount=10&type=multiple"
            f"&encode=url3986&difficulty={level}")
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as web:
         async with web.get(url) as response:
             response.raise_for_status()
-            item = (await response.json())["results"][0]
+            items = (await response.json())["results"]
+    if kind == "identification":
+        items = [i for i in items if works_without_choices(i)]
+        if not items:
+            return math_question(level)
+    item = items[0]
     answer = unquote(item["correct_answer"])
     options = [unquote(o) for o in item["incorrect_answers"]] + [answer]
     random.shuffle(options)
-    return {"level": level, "question": unquote(item["question"]),
+    return {"kind": kind, "level": level, "question": unquote(item["question"]),
             "category": unquote(item["category"]), "options": options,
-            "answer": answer, "tried": set()}
+            "answer": answer}
 
 
-async def post_question():
+async def post_question(force=True):
     global current
-    channel = client.get_channel(int(os.getenv("QUIZ_CHANNEL_ID") or 0))
-    if not channel:
-        logging.warning("Quiz is off: check QUIZ_CHANNEL_ID in .env")
-        return False
-    new = await fetch_question()
-    old, current = current, None
-    if old:
-        await channel.send(f"⏰ Time's up! The answer was **{old['answer']}**.")
-    choices = "\n".join(f"**{letter})** {discord.utils.escape_markdown(o)}"
-                        for letter, o in zip("ABCD", new["options"]))
-    await channel.send(
-        f"🧠 **{new['level'].upper()} question** ({POINTS[new['level']]} pt) "
-        f"| {new['category']}\n{discord.utils.escape_markdown(new['question'])}\n\n"
-        f"{choices}\n\n-# Reply with A, B, C or D. One try each. "
-        "Source: Open Trivia DB (CC BY-SA 4.0)",
-        allowed_mentions=discord.AllowedMentions.none())
-    new["channel"] = channel.id
-    current = new
-    return True
+    async with lock:
+        # Without force, leave an open question alone for up to an hour
+        if not force and current and time.time() - current["posted"] < 3600:
+            return False
+        channel = client.get_channel(int(os.getenv("QUIZ_CHANNEL_ID") or 0))
+        if not channel:
+            logging.warning("Quiz is off: check QUIZ_CHANNEL_ID in .env")
+            return False
+        new = await fetch_question()
+        old, current = current, None
+        if old:
+            await channel.send(f"⏰ Skipped! The answer was **{old['answer']}**.")
+        body = discord.utils.escape_markdown(new["question"])
+        if new["kind"] == "multiple":
+            body += "\n\n" + "\n".join(
+                f"**{letter})** {discord.utils.escape_markdown(o)}"
+                for letter, o in zip("ABCD", new["options"]))
+            hint = "Reply with A, B, C or D. One try each."
+        elif new["kind"] == "identification":
+            hint = "Identification: type the answer."
+        else:
+            hint = "Math: type the number."
+        if new["kind"] != "math":
+            hint += " Source: Open Trivia DB (CC BY-SA 4.0)"
+        await channel.send(
+            f"🧠 **{new['level'].upper()} question** ({POINTS[new['level']]} pt) "
+            f"| {new['category']}\n{body}\n\n-# {hint}",
+            allowed_mentions=discord.AllowedMentions.none())
+        new.update(channel=channel.id, posted=time.time(), tried=set())
+        current = new
+        return True
 
 
-@tasks.loop(hours=1)
+@tasks.loop(minutes=1)
 async def hourly():
+    # Posts the first question, retries failures, and skips hour-old questions
     try:
-        await post_question()
+        await post_question(force=False)
     except Exception:
-        logging.exception("Couldn't post the question")  # tries again next hour
+        logging.exception("Couldn't post the question")
 
 
 @hourly.before_loop
 async def wait_for_bot():
     await client.wait_until_ready()
+
+
+def clean(text):
+    """Ignore capitals, punctuation and a leading a/an/the."""
+    text = re.sub(r"[^\w\s]", "", text.casefold()).strip()
+    return re.sub(r"^(the|a|an) ", "", text)
 
 
 async def check_answer(message):
@@ -90,25 +141,47 @@ async def check_answer(message):
     if not current or message.channel.id != current["channel"]:
         return False
     text = message.content.strip().casefold()
-    options = [o.casefold() for o in current["options"]]
-    letter = text.rstrip(").")
-    if text in options:
-        choice = options.index(text)
-    elif letter in ("a", "b", "c", "d"):
-        choice = "abcd".index(letter)
+    if current["kind"] == "multiple":
+        options = [o.casefold() for o in current["options"]]
+        letter = text.rstrip(").")
+        if text in options:
+            choice = options.index(text)
+        elif letter in ("a", "b", "c", "d"):
+            choice = "abcd".index(letter)
+        else:
+            return False  # normal chat
+        if message.author.id in current["tried"]:
+            return True
+        current["tried"].add(message.author.id)
+        correct = options[choice] == current["answer"].casefold()
+    elif current["kind"] == "math":
+        number = text.replace(",", "")
+        if not re.fullmatch(r"-?\d+", number):
+            return False
+        correct = int(number) == int(current["answer"])
     else:
-        return False  # normal chat
-    if message.author.id in current["tried"]:
-        return True
-    current["tried"].add(message.author.id)
-    if current["options"][choice] != current["answer"]:
-        await message.add_reaction("❌")
+        # Unlimited tries, and wrong guesses are ignored like normal chat
+        exact = text == current["answer"].casefold()
+        if not exact and (not clean(text) or clean(text) != clean(current["answer"])):
+            return False
+        correct = True
+    if not correct:
+        try:
+            await message.add_reaction("❌")
+        except discord.HTTPException:
+            logging.warning("Can't react: give the bot Add Reactions")
         return True
     won, current = current, None  # close it before anyone else can win
     points = POINTS[won["level"]]
     total = add_points(message.guild.id, message.author.id, points)
     await message.reply(f"✅ Correct! **{won['answer']}**. +{points}, "
-                        f"you now have **{total}** points.")
+                        f"you now have **{total}** points. Next question coming…")
+    await asyncio.sleep(6)  # short break; the trivia site limits requests
+    try:
+        if not current:
+            await post_question(force=False)
+    except Exception:
+        logging.exception("Couldn't post the next question")  # the loop retries
     return True
 
 
