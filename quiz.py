@@ -141,6 +141,11 @@ async def check_answer(message):
     if not current or message.channel.id != current["channel"]:
         return False
     text = message.content.strip().casefold()
+    # A typed @mention of the bot: no AI help while a question is open
+    if re.search(rf"<@!?{client.user.id}>", message.content):
+        await message.reply("No hints while a quiz question is open! 🤫 "
+                            "Send your answer without tagging me.")
+        return True
     if current["kind"] == "multiple":
         options = [o.casefold() for o in current["options"]]
         letter = text.rstrip(").")
@@ -160,11 +165,9 @@ async def check_answer(message):
             return False
         correct = int(number) == int(current["answer"])
     else:
-        # Unlimited tries, and wrong guesses are ignored like normal chat
-        exact = text == current["answer"].casefold()
-        if not exact and (not clean(text) or clean(text) != clean(current["answer"])):
-            return False
-        correct = True
+        # Unlimited tries
+        correct = text == current["answer"].casefold() or (
+            bool(clean(text)) and clean(text) == clean(current["answer"]))
     if not correct:
         try:
             await message.add_reaction("❌")
