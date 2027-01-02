@@ -99,17 +99,18 @@ async def post_question(force=True):
             body += "\n\n" + "\n".join(
                 f"**{letter})** {discord.utils.escape_markdown(o)}"
                 for letter, o in zip("ABCD", new["options"]))
-            hint = "Reply with A, B, C or D. One try each."
+            hint = "Press A, B, C or D below. One try each."
         elif new["kind"] == "identification":
             hint = "Identification: type the answer."
         else:
             hint = "Math: type the number."
         if new["kind"] != "math":
             hint += " Source: Open Trivia DB (CC BY-SA 4.0)"
+        buttons = {"view": AnswerButtons(new)} if new["kind"] == "multiple" else {}
         await channel.send(
             f"🧠 **{new['level'].upper()} question** ({POINTS[new['level']]} pt) "
             f"| {new['category']}\n{body}\n\n-# {hint}",
-            allowed_mentions=discord.AllowedMentions.none())
+            allowed_mentions=discord.AllowedMentions.none(), **buttons)
         new.update(channel=channel.id, posted=time.time(), tried=set())
         current = new
         return True
@@ -147,18 +148,7 @@ async def check_answer(message):
                             "Send your answer without tagging me.")
         return True
     if current["kind"] == "multiple":
-        options = [o.casefold() for o in current["options"]]
-        letter = text.rstrip(").")
-        if text in options:
-            choice = options.index(text)
-        elif letter in ("a", "b", "c", "d"):
-            choice = "abcd".index(letter)
-        else:
-            return False  # normal chat
-        if message.author.id in current["tried"]:
-            return True
-        current["tried"].add(message.author.id)
-        correct = options[choice] == current["answer"].casefold()
+        return False  # answered with the buttons
     elif current["kind"] == "math":
         number = text.replace(",", "")
         if not re.fullmatch(r"-?\d+", number):
@@ -175,17 +165,59 @@ async def check_answer(message):
             logging.warning("Can't react: give the bot Add Reactions")
         return True
     won, current = current, None  # close it before anyone else can win
+    await message.reply(award(won, message.guild.id, message.author.id))
+    await next_question()
+    return True
+
+
+def award(won, guild_id, user_id):
     points = POINTS[won["level"]]
-    total = add_points(message.guild.id, message.author.id, points)
-    await message.reply(f"✅ Correct! **{won['answer']}**. +{points}, "
-                        f"you now have **{total}** points. Next question coming…")
+    total = add_points(guild_id, user_id, points)
+    return (f"✅ <@{user_id}> is correct! **{won['answer']}**. +{points}, "
+            f"total **{total}** points. Next question coming…")
+
+
+async def next_question():
     await asyncio.sleep(6)  # short break; the trivia site limits requests
     try:
         if not current:
             await post_question(force=False)
     except Exception:
         logging.exception("Couldn't post the next question")  # the loop retries
-    return True
+
+
+class AnswerButtons(discord.ui.View):
+    def __init__(self, question):
+        super().__init__(timeout=None)
+        self.question = question
+        for index, letter in enumerate("ABCD"):
+            button = discord.ui.Button(label=letter,
+                                       style=discord.ButtonStyle.primary)
+            button.callback = self.handler(index)
+            self.add_item(button)
+
+    def handler(self, index):
+        async def pressed(interaction):
+            global current
+            question, user = self.question, interaction.user
+            if current is not question:
+                await interaction.response.send_message(
+                    "This question is already closed.", ephemeral=True)
+                return
+            if user.id in question["tried"]:
+                await interaction.response.send_message(
+                    "You've already used your one try.", ephemeral=True)
+                return
+            question["tried"].add(user.id)
+            if question["options"][index] != question["answer"]:
+                await interaction.response.send_message(
+                    f"❌ {user.mention} answered **{'ABCD'[index]}**. Wrong!")
+                return
+            current = None  # close it before anyone else can win
+            await interaction.response.send_message(
+                award(question, interaction.guild_id, user.id))
+            await next_question()
+        return pressed
 
 
 def setup(bot):
